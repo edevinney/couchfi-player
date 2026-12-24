@@ -18,12 +18,18 @@ import java.net.URL
  *   the server emits a new one.
  *
  * Not seekable; readAt only advances. MediaExtractor on a streaming
- * audio source reads forward sequentially, which is fine.
+ * audio source reads forward sequentially, which is fine. To start part
+ * way into a file, pass [startByte]: what the server sends from there is
+ * presented as a stream of its own.
  */
 class IcyHttpDataSource(
     url: String,
     private val onNowPlaying: (String) -> Unit,
+    startByte: Long = 0L,
 ) : MediaDataSource() {
+
+    /** Size of the whole resource, or 0 if the server didn't say. */
+    val totalBytes: Long
 
     private val connection: HttpURLConnection
     private val input: InputStream
@@ -46,13 +52,15 @@ class IcyHttpDataSource(
             // connection early when keep-alive is in play; ask for a
             // single long-lived response.
             setRequestProperty("Connection", "close")
+            if (startByte > 0) setRequestProperty("Range", "bytes=$startByte-")
             connectTimeout = 10_000
             readTimeout    = 30_000
             instanceFollowRedirects = true
             useCaches = false
         }
         val code = connection.responseCode
-        if (code !in 200..299) {
+        // Without a 206 the server ignored the range and would restart.
+        if (code !in 200..299 || (startByte > 0 && code != 206)) {
             connection.disconnect()
             throw java.io.IOException("HTTP $code from $url")
         }
@@ -64,6 +72,8 @@ class IcyHttpDataSource(
         val genre = connection.getHeaderField("icy-genre")
         val enc   = connection.getHeaderField("Transfer-Encoding")
         val cl    = connection.getHeaderField("Content-Length")
+        val length = cl?.toLongOrNull() ?: 0L
+        totalBytes = if (length > 0) startByte + length else 0L
         Log.i(TAG, "icy connect: metaint=$metaInt name=\"${name.orEmpty()}\" " +
                   "genre=\"${genre.orEmpty()}\" transferEncoding=$enc contentLength=$cl")
     }

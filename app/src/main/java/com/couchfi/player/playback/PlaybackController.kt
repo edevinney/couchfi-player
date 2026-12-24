@@ -1,9 +1,13 @@
 package com.couchfi.player.playback
 
+import android.os.SystemClock
 import android.util.Log
 import com.couchfi.player.audio.AudioSink
 import com.couchfi.player.audio.Decoder
 import com.couchfi.player.audio.IcyHttpDataSource
+import com.couchfi.player.audio.LiveBuffer
+import com.couchfi.player.audio.LiveClock
+import com.couchfi.player.audio.LiveRecorder
 import com.couchfi.player.library.RadioStation
 import com.couchfi.player.library.TrackRecord
 import com.couchfi.player.smb.SmbMediaDataSource
@@ -25,8 +29,8 @@ class PlaybackController(
     }
     enum class State { IDLE, PLAYING, PAUSED }
 
-    /** A source played over HTTP rather than from the NAS. None of them
-     *  can seek, and none auto-advance. */
+    /** A source played over HTTP rather than from the NAS. They don't
+     *  skip between items or auto-advance. */
     sealed class Stream {
         abstract val url: String
         data class Radio(val station: RadioStation) : Stream() {
@@ -67,6 +71,11 @@ class PlaybackController(
     /** The open HTTP connection, so Stop can abort a blocked read. */
     private var activeConnection: IcyHttpDataSource? = null
     private val connectionLock = Any()
+    /** Recording of the live station, kept while it plays or is paused. */
+    @Volatile private var live: LiveRecorder? = null
+    private val liveClock = LiveClock()
+    /** Size of the current episode's file, learned on first connect. */
+    @Volatile private var episodeBytes = 0L
     /** Latest Icy "now playing" string reported by the radio source, or empty. */
     @Volatile var nowPlaying: String = ""
         private set
@@ -121,6 +130,7 @@ class PlaybackController(
             durationMs = 0L,
         )
         Log.i(TAG, "playRadio: ${station.name} @ ${station.url}")
+        closeLive()
         playStream(Stream.Radio(station), stub)
     }
 
@@ -134,6 +144,8 @@ class PlaybackController(
             durationMs = episode.durationMs,
         )
         Log.i(TAG, "playEpisode: ${episode.showTitle} @ ${episode.url}")
+        closeLive()
+        episodeBytes = 0L
         playStream(episode, stub)
     }
 
@@ -159,16 +171,20 @@ class PlaybackController(
         onTrackChanged(stub)
     }
 
-    private fun startStream(stream: Stream) {
+    /** [fromMs] is a time into the episode, or since tuning in. */
+    private fun startStream(stream: Stream, fromMs: Long = 0L) {
         retireDecode()
         val gen = decodeGen
-        seekOnStartMs = 0L
-        decodedPositionMs = 0L
+        seekOnStartMs = fromMs
+        decodedPositionMs = fromMs
         clearNowPlaying()
         sink.flush()
         paused = false
         setState(State.PLAYING)
-        thread = Thread({ runStream(stream, gen) }, "couchfi-stream").also { it.start() }
+        thread = Thread({
+            if (stream is Stream.Radio) runLive(stream, fromMs, gen)
+            else runStream(stream, fromMs, gen)
+        }, "couchfi-stream").also { it.start() }
     }
 
     /** Replace the now-playing line for the stream at [url], if it is
@@ -211,8 +227,37 @@ class PlaybackController(
         onTrackChanged(t)
     }
 
+    /** The range [seek] can reach, or null if nothing can be sought. */
+    fun seekWindow(): Pair<Long, Long>? = when (currentStream) {
+        is Stream.Radio -> live?.let { liveClock.window(decodedPositionMs, now()) }
+        else -> queue.current?.durationMs?.takeIf { it > 0 }?.let { 0L to it }
+    }
+
+    /** How far playback is behind a live station. */
+    val behindLiveMs: Long
+        get() = if (isRadio && live != null) liveClock.delay(now()) else 0L
+
+    private fun now() = SystemClock.elapsedRealtime()
+
     fun seek(ms: Long) {
-        if (isStream) return
+        when (val stream = currentStream) {
+            is Stream.Radio -> {
+                val buffer = live?.buffer ?: return
+                val start = buffer.startUs / 1_000L
+                // Stay a little short of the newest frame, so there is
+                // something to play while more arrives.
+                val newest = (buffer.endUs / 1_000L - LIVE_MARGIN_MS).coerceAtLeast(start)
+                val target = liveClock.seek(decodedPositionMs, ms, start, newest, now()) ?: return
+                startStream(stream, target)
+                return
+            }
+            is Stream.Episode -> {
+                val latest = (stream.durationMs - 5_000L).coerceAtLeast(0L)
+                startStream(stream, ms.coerceIn(0L, latest))
+                return
+            }
+            null -> {}
+        }
         val track = queue.current ?: return
         val clamped = ms.coerceAtLeast(0L).let {
             if (track.durationMs > 0) it.coerceAtMost(track.durationMs - 100) else it
@@ -232,6 +277,7 @@ class PlaybackController(
     fun pause() {
         if (stateRef == State.PLAYING) {
             paused = true
+            liveClock.pause(now())
             setState(State.PAUSED)
         }
     }
@@ -239,12 +285,14 @@ class PlaybackController(
     fun resume() {
         if (stateRef == State.PAUSED) {
             paused = false
+            liveClock.resume(now())
             setState(State.PLAYING)
         }
     }
 
     fun stop() {
         retireDecode()
+        closeLive()
         sink.flush()   // dump the ring so stop is audibly instant
         paused = false
         decodedPositionMs = 0L
@@ -265,7 +313,7 @@ class PlaybackController(
                 } ?: 0L
                 val stream = currentStream
                 if (stream != null) {
-                    startStream(stream)
+                    startStream(stream, if (stream is Stream.Episode) resumeMs else 0L)
                 } else if (queue.current != null) {
                     startCurrent(fromMs = resumeMs)
                 }
@@ -275,7 +323,13 @@ class PlaybackController(
 
     // ── internals ──────────────────────────────────────────────────────
 
+    private fun closeLive() {
+        live?.close()
+        live = null
+    }
+
     private fun startCurrent(fromMs: Long) {
+        closeLive()
         retireDecode()
         val gen = decodeGen
         val track = queue.current ?: return
@@ -354,26 +408,31 @@ class PlaybackController(
         }
     }
 
-    private fun runStream(stream: Stream, gen: Int) {
-        Log.i(TAG, "runStream BEGIN: ${stream.url} gen=$gen")
+    private fun runStream(stream: Stream, fromMs: Long, gen: Int) {
+        Log.i(TAG, "runStream BEGIN: ${stream.url} from=${fromMs}ms gen=$gen")
         try {
+            val duration = (stream as Stream.Episode).durationMs
+            // Constant bit rate, so time maps to bytes in proportion.
+            var startByte = 0L
+            if (fromMs > 0 && duration > 0) {
+                if (episodeBytes <= 0) episodeBytes = contentLength(stream.url)
+                startByte = episodeBytes * fromMs / duration
+            }
+            val baseMs = if (startByte > 0) fromMs else 0L
             Decoder().decodeUrl(
                 url = stream.url,
-                onPositionUs = { us -> if (gen == decodeGen) decodedPositionMs = us / 1_000L },
-                onNowPlaying = { title ->
-                    if (gen == decodeGen) {
-                        nowPlaying = title
-                        onNowPlayingChanged(title)
-                    }
-                },
+                startByte = startByte,
+                onPositionUs = { us -> if (gen == decodeGen) decodedPositionMs = baseMs + us / 1_000L },
                 onSampleRate = { rate -> if (gen == decodeGen) onSourceRate(rate) },
-                sink = Decoder.PcmSink { pcm, frames ->
-                    val out = if (stream is Stream.Radio) applyRadioGain(pcm, frames) else pcm
-                    pushAll(out, frames, gen)
-                },
+                sink = Decoder.PcmSink { pcm, frames -> pushAll(pcm, frames, gen) },
                 onOpened = { connection ->
                     synchronized(connectionLock) {
-                        (gen == decodeGen).also { if (it) activeConnection = connection }
+                        (gen == decodeGen).also {
+                            if (it) {
+                                activeConnection = connection
+                                episodeBytes = connection.totalBytes
+                            }
+                        }
                     }
                 },
                 shouldContinue = { gen == decodeGen },
@@ -381,11 +440,77 @@ class PlaybackController(
         } catch (t: Throwable) {
             Log.e(TAG, "stream decode failed", t)
         }
+        finishStream(gen)
+    }
+
+    private fun runLive(stream: Stream.Radio, fromMs: Long, gen: Int) {
+        Log.i(TAG, "runLive BEGIN: ${stream.url} from=${fromMs}ms gen=$gen")
+        val recorder = synchronized(connectionLock) {
+            if (gen != decodeGen) return
+            live ?: LiveRecorder(stream.url).also { live = it; liveClock.tunedIn(now()) }
+        }
+        try {
+            val streamFormat = recorder.awaitFormat { gen == decodeGen }
+            if (streamFormat != null) {
+                val buffer = recorder.buffer
+                val source = object : Decoder.SampleSource {
+                    var seq = buffer.seqAt(fromMs * 1_000L)
+                    var frame: LiveBuffer.Frame? = null
+                    override val format: android.media.MediaFormat = streamFormat
+                    override fun ready(): Boolean {
+                        // Paused past the end of the buffer: skip to what's left.
+                        if (seq < buffer.firstSeq) seq = buffer.firstSeq
+                        frame = buffer.frame(seq)
+                        return frame != null || buffer.isFinished
+                    }
+                    override fun read(buffer: java.nio.ByteBuffer): Int {
+                        val f = frame ?: return -1
+                        buffer.clear()
+                        buffer.put(f.data)
+                        return f.data.size
+                    }
+                    override val timeUs: Long get() = frame?.timeUs ?: 0L
+                    override fun advance() { seq++ }
+                    override fun release() {}
+                }
+                Decoder().decodeSamples(
+                    source = source,
+                    onPositionUs = { us ->
+                        if (gen == decodeGen) {
+                            decodedPositionMs = us / 1_000L
+                            val title = buffer.titleAt(us)
+                            if (title.isNotEmpty() && title != nowPlaying) {
+                                nowPlaying = title
+                                onNowPlayingChanged(title)
+                            }
+                        }
+                    },
+                    onSampleRate = { rate -> if (gen == decodeGen) onSourceRate(rate) },
+                    sink = Decoder.PcmSink { pcm, frames -> pushAll(applyRadioGain(pcm, frames), frames, gen) },
+                    shouldContinue = { gen == decodeGen },
+                )
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "live decode failed", t)
+        }
+        if (gen == decodeGen) closeLive()
+        finishStream(gen)
+    }
+
+    private fun finishStream(gen: Int) {
         Log.i(TAG, "runStream END: gen=$gen")
         if (gen == decodeGen) {
             clearNowPlaying()
             setState(State.IDLE)
         }
+    }
+
+    private fun contentLength(url: String): Long {
+        val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        connection.requestMethod = "HEAD"
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 10_000
+        return try { connection.contentLengthLong.coerceAtLeast(0L) } finally { connection.disconnect() }
     }
 
     private fun applyRadioGain(pcm: FloatArray, frames: Int): FloatArray {
@@ -438,5 +563,6 @@ class PlaybackController(
 
     companion object {
         private const val TAG = "couchfi.playback"
+        private const val LIVE_MARGIN_MS = 2_000L
     }
 }

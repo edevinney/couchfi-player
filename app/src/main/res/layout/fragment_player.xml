@@ -133,6 +133,8 @@
 
         <SeekBar
             android:id="@+id/player_seek"
+            android:nextFocusLeft="@+id/player_seek"
+            android:nextFocusRight="@+id/player_seek"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"

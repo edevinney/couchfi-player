@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.util.Log
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 // Wraps MediaExtractor + MediaCodec to stream interleaved-stereo float PCM
@@ -58,6 +59,37 @@ class Decoder {
         return decodeFrom(extractor, sink, startMs, onPositionUs, onSampleRate, shouldContinue)
     }
 
+    /** Compressed frames to feed the codec. */
+    interface SampleSource {
+        val format: MediaFormat
+        /** False while the next frame hasn't arrived yet. */
+        fun ready(): Boolean
+        /** Copy the current frame into [buffer]; -1 at the end. */
+        fun read(buffer: ByteBuffer): Int
+        val timeUs: Long
+        fun advance()
+        fun release()
+    }
+
+    private class ExtractorSource(
+        private val extractor: MediaExtractor, override val format: MediaFormat,
+    ) : SampleSource {
+        override fun ready() = true
+        override fun read(buffer: ByteBuffer) = extractor.readSampleData(buffer, 0)
+        override val timeUs: Long get() = extractor.sampleTime
+        override fun advance() { extractor.advance() }
+        override fun release() = extractor.release()
+    }
+
+    /** Open [url] as a stream, resolving .m3u/.pls playlists first. */
+    fun openStream(
+        url: String, startByte: Long = 0L, onNowPlaying: (String) -> Unit = {},
+    ): IcyHttpDataSource {
+        val streamUrl = resolvePlaylistIfAny(url) ?: url
+        if (streamUrl != url) Log.i(TAG, "resolved playlist: $url -> $streamUrl")
+        return IcyHttpDataSource(streamUrl, onNowPlaying, startByte)
+    }
+
     fun interface NowPlayingReporter {
         fun update(title: String)
     }
@@ -77,10 +109,9 @@ class Decoder {
         onSampleRate: SampleRateReporter = SampleRateReporter { },
         onOpened: (IcyHttpDataSource) -> Boolean = { true },
         shouldContinue: () -> Boolean = { true },
+        startByte: Long = 0L,
     ): Info? {
-        val streamUrl = resolvePlaylistIfAny(url) ?: url
-        if (streamUrl != url) Log.i(TAG, "resolved playlist: $url -> $streamUrl")
-        val icy = IcyHttpDataSource(streamUrl) { onNowPlaying.update(it) }
+        val icy = openStream(url, startByte) { onNowPlaying.update(it) }
         if (!onOpened(icy)) {
             icy.close()
             return null
@@ -112,17 +143,28 @@ class Decoder {
             if (mime.startsWith("audio/")) { track = i; format = f; break }
         }
         require(track >= 0 && format != null) { "no audio track in source" }
-        val trackFormat = format
         extractor.selectTrack(track)
-
-        val mime = trackFormat.getString(MediaFormat.KEY_MIME)!!
-        val inRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val inCh   = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        Log.i(TAG, "track=$track mime=$mime rate=$inRate channels=$inCh")
-
         if (startMs > 0L) {
             extractor.seekTo(startMs * 1_000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
         }
+        return decodeSamples(
+            ExtractorSource(extractor, format), sink, onPositionUs, onSampleRate, shouldContinue,
+        )
+    }
+
+    /** Decode frames from [source] until it ends or playback moves on. */
+    fun decodeSamples(
+        source: SampleSource,
+        sink: PcmSink,
+        onPositionUs: PositionReporter = PositionReporter { },
+        onSampleRate: SampleRateReporter = SampleRateReporter { },
+        shouldContinue: () -> Boolean = { true },
+    ): Info {
+        val trackFormat = source.format
+        val mime = trackFormat.getString(MediaFormat.KEY_MIME)!!
+        val inRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        val inCh   = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        Log.i(TAG, "mime=$mime rate=$inRate channels=$inCh")
 
         val codec = MediaCodec.createDecoderByType(mime)
         codec.configure(trackFormat, null, null, 0)
@@ -143,11 +185,11 @@ class Decoder {
         try {
             while (!eosOut && !Thread.currentThread().isInterrupted && shouldContinue()) {
                 // Feed input.
-                if (!eosIn) {
+                if (!eosIn && source.ready()) {
                     val idx = codec.dequeueInputBuffer(TIMEOUT_US)
                     if (idx >= 0) {
                         val inBuf = codec.getInputBuffer(idx)!!
-                        val n = extractor.readSampleData(inBuf, 0)
+                        val n = source.read(inBuf)
                         if (n < 0) {
                             codec.queueInputBuffer(
                                 idx, 0, 0, 0,
@@ -156,9 +198,9 @@ class Decoder {
                             eosIn = true
                         } else {
                             codec.queueInputBuffer(
-                                idx, 0, n, extractor.sampleTime, 0
+                                idx, 0, n, source.timeUs, 0
                             )
-                            extractor.advance()
+                            source.advance()
                         }
                     }
                 }
@@ -229,7 +271,7 @@ class Decoder {
         } finally {
             runCatching { codec.stop() }
             runCatching { codec.release() }
-            runCatching { extractor.release() }
+            runCatching { source.release() }
         }
 
         Log.i(TAG, "decode done (eos=$eosOut)")

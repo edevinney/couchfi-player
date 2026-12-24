@@ -33,6 +33,7 @@ object WpfwPlaylist {
 
     private const val BASE = "https://confessor.wpfwfm.org/playlist/"
     private const val FRESH_MS = 15 * 60 * 1000L
+    private const val BEHIND_MS = 60 * 1000L
     private const val CLOCK_SLACK_MS = 2 * 60 * 1000L
 
     /** Pacifica serves WPFW from more than one host and port. */
@@ -55,7 +56,12 @@ object WpfwPlaylist {
 
     /** The line to show for the live stream: the current track if one is
      *  known and recent, else the show name. */
-    fun nowPlayingLine(): String? {
+    fun nowPlayingLine(behindMs: Long = 0L): String? {
+        if (behindMs > BEHIND_MS) {
+            // Rewound: the on-air feed is ahead of what's being heard.
+            val then = System.currentTimeMillis() - behindMs
+            return trackAt(day(then), then)?.let { line(it.song, it.artist) }
+        }
         val onAir = onAir() ?: return null
         if (onAir.song.isNotEmpty()) return line(onAir.song, onAir.artist)
         val now = System.currentTimeMillis()
@@ -73,6 +79,12 @@ object WpfwPlaylist {
         tracksForShow(blocks, showName)
             .firstOrNull { it.timeMs <= nowMs + CLOCK_SLACK_MS }
             ?.takeIf { nowMs - it.timeMs <= FRESH_MS }
+
+    /** Whatever had been logged most recently at [atMs], if recently. */
+    fun trackAt(blocks: List<WpfwBlock>, atMs: Long): WpfwTrack? =
+        blocks.flatMap { it.tracks }
+            .filter { it.timeMs <= atMs && atMs - it.timeMs <= FRESH_MS }
+            .maxByOrNull { it.timeMs }
 
     /** All tracks of [showName], newest first. */
     fun tracksForShow(blocks: List<WpfwBlock>, showName: String): List<WpfwTrack> =

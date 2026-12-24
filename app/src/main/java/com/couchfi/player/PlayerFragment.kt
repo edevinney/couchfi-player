@@ -44,7 +44,9 @@ class PlayerFragment : Fragment() {
         fun currentRadioGainDb(): Float
         fun onPlayerOpenRadioGain()
 
-        /** True for radio and archive episodes, which can't seek or skip. */
+        /** The range that can be sought, or null. */
+        fun currentSeekWindow(): Pair<Long, Long>?
+        /** True for radio and archive episodes, which can't skip. */
         fun currentIsStream(): Boolean
         fun currentHasTracks(): Boolean
         fun onPlayerOpenTracks()
@@ -94,7 +96,7 @@ class PlayerFragment : Fragment() {
         modeLabel = v.findViewById(R.id.player_mode)
         gainLabel = v.findViewById(R.id.player_gain)
         tracksLabel = v.findViewById(R.id.player_tracks)
-        skipControls = listOf(R.id.btn_prev, R.id.btn_rew, R.id.btn_ff, R.id.btn_next, R.id.btn_shuffle)
+        skipControls = listOf(R.id.btn_prev, R.id.btn_next, R.id.btn_shuffle)
             .map { v.findViewById(it) }
         updateModeLabel(
             host?.currentOutputMode() ?: OutputMode.DEFAULT,
@@ -125,7 +127,7 @@ class PlayerFragment : Fragment() {
             override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
                     userScrubbing = true
-                    elapsed.text = formatMs(progressToMs(progress))
+                    elapsed.text = positionText(progressToMs(progress), host?.currentSeekWindow())
                     // Debounce: defer the actual seek until input settles.
                     scheduleSeekCommit(progress, immediate = false)
                 }
@@ -236,11 +238,10 @@ class PlayerFragment : Fragment() {
         album.text  = t?.album.orEmpty()
         durationMs  = t?.durationMs ?: 0L
         val isLive = durationMs <= 0L
-        val canSeek = !isLive && host?.currentIsStream() != true
         total.text  = if (isLive) "live" else formatMs(durationMs)
         seek.progress = 0
-        seek.isEnabled = canSeek            // no scrub on streams
-        seek.isFocusable = canSeek          // skip it during D-pad nav
+        seek.isEnabled = true
+        seek.isFocusable = true
         elapsed.text = if (isLive) "" else "0:00"
         val canSkip = host?.currentIsStream() != true
         skipControls.forEach {
@@ -257,10 +258,17 @@ class PlayerFragment : Fragment() {
             override fun run() {
                 if (!userScrubbing) {
                     val pos = host?.currentPositionMs() ?: 0L
-                    elapsed.text = formatMs(pos)
-                    if (durationMs > 0) {
-                        val p = (pos * seek.max / durationMs).toInt().coerceIn(0, seek.max)
-                        seek.progress = p
+                    val window = host?.currentSeekWindow()
+                    elapsed.text = positionText(pos, window)
+                    if (window != null && window.second > window.first) {
+                        val atNow = durationMs <= 0 && window.second - pos < LIVE_SLACK_MS
+                        val p = ((pos - window.first) * seek.max / (window.second - window.first))
+                            .toInt().coerceIn(0, seek.max)
+                        // One left/right press on the bar moves this far.
+                        val length = window.second - window.first
+                        seek.keyProgressIncrement =
+                            ((KEY_STEP_MS * seek.max + length - 1) / length).toInt().coerceIn(1, seek.max)
+                        seek.progress = if (atNow) seek.max else p
                     }
                 }
                 tickHandler.postDelayed(this, TICK_MS)
@@ -275,13 +283,21 @@ class PlayerFragment : Fragment() {
         tickRunnable = null
     }
 
+    /** Elapsed time, or on a live station how far behind it we are. */
+    private fun positionText(ms: Long, window: Pair<Long, Long>?): String {
+        if (durationMs > 0) return formatMs(ms)
+        val behind = if (window == null) 0L else window.second - ms
+        return if (behind < LIVE_SLACK_MS) "" else "-" + formatMs(behind)
+    }
+
     private fun progressToMs(progress: Int): Long {
-        if (durationMs <= 0 || seek.max <= 0) return 0L
-        return (progress.toLong() * durationMs / seek.max)
+        val (start, end) = host?.currentSeekWindow() ?: return 0L
+        if (seek.max <= 0) return 0L
+        return start + progress.toLong() * (end - start) / seek.max
     }
 
     private fun scheduleSeekCommit(progress: Int, immediate: Boolean) {
-        if (durationMs <= 0) return
+        if (host?.currentSeekWindow() == null) return
         pendingSeekMs = progressToMs(progress)
         seekCommitRunnable?.let { seekCommitHandler.removeCallbacks(it) }
         val r = Runnable {
@@ -323,6 +339,9 @@ class PlayerFragment : Fragment() {
     companion object {
         private const val TAG             = "couchfi.player"
         private const val TICK_MS         = 250L
+        private const val KEY_STEP_MS     = 10_000L
+        /** Less delay than this on a live station counts as now. */
+        private const val LIVE_SLACK_MS   = 1_000L
         // Wait this long after the last D-pad nudge before actually
         // kicking off a new decode. Keeps rapid scrubbing smooth.
         private const val SEEK_DEBOUNCE_MS = 300L

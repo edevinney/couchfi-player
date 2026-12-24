@@ -636,6 +636,7 @@ class MainActivity :
     override fun onPlayerShuffle()      { service?.playback?.setShuffleTail() }
 
     override fun currentTrack(): TrackRecord? = service?.playback?.currentTrack
+    override fun currentSeekWindow(): Pair<Long, Long>? = service?.playback?.seekWindow()
     override fun currentPositionMs(): Long     = service?.playback?.positionMs ?: 0L
     override fun currentState(): PlaybackController.State =
         service?.playback?.state ?: PlaybackController.State.IDLE

@@ -459,7 +459,7 @@ class PlaybackService : Service() {
             try {
                 while (!self.isInterrupted) {
                     val line = try {
-                        WpfwPlaylist.nowPlayingLine()
+                        WpfwPlaylist.nowPlayingLine(playback?.behindLiveMs ?: 0L)
                     } catch (t: Throwable) {
                         Log.w(TAG, "playlist poll failed: ${t.javaClass.simpleName}")
                         null
