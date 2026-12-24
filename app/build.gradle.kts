@@ -74,4 +74,6 @@ dependencies {
     implementation("androidx.leanback:leanback:1.2.0-alpha04")
     implementation("com.hierynomus:smbj:0.13.0")
     implementation("org.yaml:snakeyaml:2.2")
+    implementation("org.jsoup:jsoup:1.17.2")
+    testImplementation("junit:junit:4.13.2")
 }

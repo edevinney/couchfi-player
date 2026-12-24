@@ -223,6 +223,54 @@ class LibraryDb(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    /** Every track in Artists-view order: by artist, then each artist's
+     *  albums and tracks as [listAlbumsByArtist] and [listTracksInAlbum]
+     *  order them. One query, because asking album by album scans the
+     *  whole table once per album. */
+    fun listAllTracksByArtist(): List<TrackRecord> {
+        val out = ArrayList<TrackRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT $TRACK_COLS
+            FROM tracks
+            JOIN (SELECT COALESCE(NULLIF(album_artist, ''), artist) AS name,
+                         album     AS album_name,
+                         MIN(year) AS album_year
+                  FROM tracks
+                  WHERE album != ''
+                  GROUP BY name, album_name) AS a
+              ON a.name = COALESCE(NULLIF(album_artist, ''), artist)
+             AND a.album_name = album
+            WHERE a.name != ''
+            ORDER BY a.album_year IS NULL, a.album_year, LOWER(a.album_name), a.album_name,
+                     disc_num, track_num, LOWER(title)
+            """.trimIndent(), null
+        ).use { c -> while (c.moveToNext()) out += readRow(c) }
+        // Take the artist order from listArtists(), so spellings that differ
+        // only in case sort as they do there. The sort is stable.
+        val rank = listArtists().withIndex().associate { (i, name) -> name to i }
+        out.sortBy { rank[it.albumArtist?.ifEmpty { null } ?: it.artist] }
+        return out
+    }
+
+    /** Every track in Albums-view order: albums as [listAllAlbums] orders
+     *  them, tracks as [listTracksInAlbum] does. One query for the tracks,
+     *  for the same reason as [listAllTracksByArtist]. */
+    fun listAllTracksByAlbum(): List<TrackRecord> {
+        val out = ArrayList<TrackRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT $TRACK_COLS
+            FROM tracks
+            WHERE album != ''
+            ORDER BY disc_num, track_num, LOWER(title)
+            """.trimIndent(), null
+        ).use { c -> while (c.moveToNext()) out += readRow(c) }
+        val rank = listAllAlbums().withIndex().associate { (i, a) -> (a.artist to a.album) to i }
+        out.sortBy { rank[(it.albumArtist?.ifEmpty { null } ?: it.artist) to it.album] }
+        return out
+    }
+
     fun listAllSongs(): List<TrackRecord> {
         val out = ArrayList<TrackRecord>()
         readableDatabase.rawQuery(

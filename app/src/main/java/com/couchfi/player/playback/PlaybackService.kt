@@ -26,6 +26,7 @@ import com.couchfi.player.library.LibraryDb
 import com.couchfi.player.library.LibraryScanner
 import com.couchfi.player.library.RadioLoader
 import com.couchfi.player.library.RadioStation
+import com.couchfi.player.library.WpfwPlaylist
 import com.couchfi.player.settings.OutputMode
 import com.couchfi.player.settings.Settings
 import com.couchfi.player.smb.SmbBrowser
@@ -81,6 +82,8 @@ class PlaybackService : Service() {
     @Volatile var playback:   PlaybackController? = null; private set
 
     private var scanThread: Thread? = null
+    @Volatile private var initializing = false
+    private var playlistPoller: Thread? = null
     private val listeners = CopyOnWriteArraySet<Listener>()
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -144,10 +147,11 @@ class PlaybackService : Service() {
             return false
         }
         sink = newSink
-        if (playback == null) {
+        if (playback == null && !initializing) {
+            initializing = true
             // Cold start: connect to SMB, build the controller.
             Thread({ initSmbAndPlayback(newSink) }, "couchfi-svc-init").start()
-        } else {
+        } else if (playback != null) {
             // Warm re-attach after releaseAudio(): the SMB client and
             // controller are still alive; just hand them the new sink.
             playback?.setSink(newSink)
@@ -308,11 +312,15 @@ class PlaybackService : Service() {
                 onTrackChanged      = { main.post { dispatchTrackChanged() } }
                 onNowPlayingChanged = { main.post { dispatchNowPlayingChanged() } }
             }
+            // The sink may have been released or reopened while SMB connected.
+            sink?.let(pb::setSink)
             playback = pb
             libraryDb = LibraryDb(applicationContext)
             main.post { listeners.forEach { it.onServiceReady() } }
         } catch (t: Throwable) {
             Log.e(TAG, "SMB connect failed", t)
+        } finally {
+            initializing = false
         }
     }
 
@@ -438,7 +446,39 @@ class PlaybackService : Service() {
 
     // ── state dispatch + foreground ────────────────────────────────────
 
+    /** WPFW's stream carries no track names, so while it plays, read them
+     *  from the station's playlist. Call on the main thread. */
+    private fun updatePlaylistPoller(state: PlaybackController.State) {
+        playlistPoller?.interrupt()
+        playlistPoller = null
+        if (state != PlaybackController.State.PLAYING) return
+        val url = (playback?.currentStream as? PlaybackController.Stream.Radio)?.url ?: return
+        if (!WpfwPlaylist.isWpfwStream(url)) return
+        val poller = Thread({
+            val self = Thread.currentThread()
+            try {
+                while (!self.isInterrupted) {
+                    val line = try {
+                        WpfwPlaylist.nowPlayingLine()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "playlist poll failed: ${t.javaClass.simpleName}")
+                        null
+                    }
+                    main.post {
+                        if (playlistPoller === self) playback?.publishNowPlaying(url, line.orEmpty())
+                    }
+                    Thread.sleep(PLAYLIST_POLL_MS)
+                }
+            } catch (_: InterruptedException) {
+                // Playback stopped or changed.
+            }
+        }, "couchfi-playlist")
+        playlistPoller = poller
+        poller.start()
+    }
+
     private fun onStateInternal(s: PlaybackController.State) {
+        updatePlaylistPoller(s)
         listeners.forEach { it.onState(s) }
         when (s) {
             PlaybackController.State.PLAYING -> {
@@ -554,7 +594,8 @@ class PlaybackService : Service() {
         val title = pb?.currentTrack?.title
             ?: pb?.nowPlaying?.takeIf { it.isNotBlank() }
             ?: "CouchFi"
-        val subtitle = pb?.currentTrack?.let {
+        val onAir = pb?.takeIf { it.isStream }?.nowPlaying?.takeIf { it.isNotBlank() }
+        val subtitle = onAir ?: pb?.currentTrack?.let {
             (it.albumArtist?.takeIf { s -> s.isNotBlank() } ?: it.artist).ifBlank { it.album }
         } ?: pb?.nowPlaying?.takeIf { it.isNotBlank() }
           ?: when (state) {
@@ -639,6 +680,7 @@ class PlaybackService : Service() {
     // ── teardown ───────────────────────────────────────────────────────
 
     private fun tearDown() {
+        updatePlaylistPoller(PlaybackController.State.IDLE)
         runCatching { playback?.stop() }
         playback = null
         smbBrowser = null
@@ -663,6 +705,7 @@ class PlaybackService : Service() {
         private const val WAKE_TAG = "couchfi:playback"
         private const val WAKE_TIMEOUT_MS = 6L * 60 * 60 * 1000   // 6 h safety cap
         private const val MAX_DAC_RATE_HZ = 192_000
+        private const val PLAYLIST_POLL_MS = 60_000L
         // Soft-stop timing is adaptive: wait for the ring to drain + a
         // small margin, clamped to [MIN, MAX]. MIN keeps stop() snappy
         // (its flush has already cleared the ring); MAX guards against

@@ -51,10 +51,11 @@ class Decoder {
         startMs: Long = 0L,
         onPositionUs: PositionReporter = PositionReporter { },
         onSampleRate: SampleRateReporter = SampleRateReporter { },
+        shouldContinue: () -> Boolean = { true },
     ): Info {
         val extractor = MediaExtractor()
         extractor.setDataSource(source)
-        return decodeFrom(extractor, sink, startMs, onPositionUs, onSampleRate)
+        return decodeFrom(extractor, sink, startMs, onPositionUs, onSampleRate, shouldContinue)
     }
 
     fun interface NowPlayingReporter {
@@ -63,17 +64,27 @@ class Decoder {
 
     /** HTTP streaming entry point — resolves .m3u/.pls playlists first,
      *  then opens a custom Icy-aware source so we can expose the station's
-     *  "now playing" metadata. No seek support. */
+     *  "now playing" metadata. No seek support.
+     *
+     *  [onOpened] receives the live connection so the caller can abort
+     *  it; returning false means playback was already cancelled, and the
+     *  connection is closed at once (null result). */
     fun decodeUrl(
         url: String,
         sink: PcmSink,
         onPositionUs: PositionReporter = PositionReporter { },
         onNowPlaying: NowPlayingReporter = NowPlayingReporter { },
         onSampleRate: SampleRateReporter = SampleRateReporter { },
-    ): Info {
+        onOpened: (IcyHttpDataSource) -> Boolean = { true },
+        shouldContinue: () -> Boolean = { true },
+    ): Info? {
         val streamUrl = resolvePlaylistIfAny(url) ?: url
         if (streamUrl != url) Log.i(TAG, "resolved playlist: $url -> $streamUrl")
         val icy = IcyHttpDataSource(streamUrl) { onNowPlaying.update(it) }
+        if (!onOpened(icy)) {
+            icy.close()
+            return null
+        }
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(icy)
@@ -81,7 +92,7 @@ class Decoder {
             runCatching { icy.close() }
             throw t
         }
-        return decodeFrom(extractor, sink, 0L, onPositionUs, onSampleRate)
+        return decodeFrom(extractor, sink, 0L, onPositionUs, onSampleRate, shouldContinue)
     }
 
     private fun decodeFrom(
@@ -90,6 +101,7 @@ class Decoder {
         startMs: Long,
         onPositionUs: PositionReporter,
         onSampleRate: SampleRateReporter,
+        shouldContinue: () -> Boolean,
     ): Info {
 
         var track = -1
@@ -129,7 +141,7 @@ class Decoder {
         var eosOut = false
 
         try {
-            while (!eosOut && !Thread.currentThread().isInterrupted) {
+            while (!eosOut && !Thread.currentThread().isInterrupted && shouldContinue()) {
                 // Feed input.
                 if (!eosIn) {
                     val idx = codec.dequeueInputBuffer(TIMEOUT_US)

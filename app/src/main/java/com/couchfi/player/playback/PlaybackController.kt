@@ -3,6 +3,7 @@ package com.couchfi.player.playback
 import android.util.Log
 import com.couchfi.player.audio.AudioSink
 import com.couchfi.player.audio.Decoder
+import com.couchfi.player.audio.IcyHttpDataSource
 import com.couchfi.player.library.RadioStation
 import com.couchfi.player.library.TrackRecord
 import com.couchfi.player.smb.SmbMediaDataSource
@@ -24,6 +25,21 @@ class PlaybackController(
     }
     enum class State { IDLE, PLAYING, PAUSED }
 
+    /** A source played over HTTP rather than from the NAS. None of them
+     *  can seek, and none auto-advance. */
+    sealed class Stream {
+        abstract val url: String
+        data class Radio(val station: RadioStation) : Stream() {
+            override val url: String get() = station.url
+        }
+        data class Episode(
+            override val url: String,
+            val showTitle: String,
+            val airTimeMs: Long,
+            val durationMs: Long,
+        ) : Stream()
+    }
+
     val queue = PlaybackQueue()
 
     @Volatile private var stateRef = State.IDLE
@@ -44,9 +60,13 @@ class PlaybackController(
 
     /** Ask the next Play-from-IDLE to start at [ms] rather than 0. */
     fun requestResumeFrom(ms: Long) { pendingResumeMs = ms.coerceAtLeast(0L) }
-    /** Non-null while the last-requested playback was radio (used on
-     *  Play-from-IDLE to re-invoke runRadio rather than the SMB path). */
-    @Volatile private var currentRadio: RadioStation? = null
+    /** Non-null while the last-requested playback was a stream (used on
+     *  Play-from-IDLE to reconnect rather than take the SMB path). */
+    @Volatile var currentStream: Stream? = null
+        private set
+    /** The open HTTP connection, so Stop can abort a blocked read. */
+    private var activeConnection: IcyHttpDataSource? = null
+    private val connectionLock = Any()
     /** Latest Icy "now playing" string reported by the radio source, or empty. */
     @Volatile var nowPlaying: String = ""
         private set
@@ -56,7 +76,8 @@ class PlaybackController(
      *  read on every pushAll so the change takes effect mid-stream. */
     @Volatile var radioGainDb: Float = 0f
 
-    val isRadio: Boolean get() = currentRadio != null
+    val isRadio: Boolean get() = currentStream is Stream.Radio
+    val isStream: Boolean get() = currentStream != null
 
     private var radioScratch = FloatArray(0)
 
@@ -72,7 +93,7 @@ class PlaybackController(
 
     /** Play a single track (replaces queue with just that one). */
     fun playTrack(track: TrackRecord) {
-        currentRadio = null
+        currentStream = null
         queue.set(listOf(track), 0)
         startCurrent(fromMs = 0L)
         onTrackChanged(track)
@@ -81,7 +102,7 @@ class PlaybackController(
     /** Play a whole album/list starting at [startIndex]. */
     fun playQueue(tracks: List<TrackRecord>, startIndex: Int = 0) {
         if (tracks.isEmpty()) return
-        currentRadio = null
+        currentStream = null
         queue.set(tracks, startIndex)
         Log.i(TAG, "playQueue: size=${tracks.size} startIndex=$startIndex -> ${queue.current?.title}")
         startCurrent(fromMs = 0L)
@@ -90,40 +111,84 @@ class PlaybackController(
 
     /** Play an internet-radio station. Replaces the queue with a
      *  synthetic one-track entry so the rest of the transport treats
-     *  it the same, but the decode path uses Decoder.decodeUrl (no
-     *  seek, no duration, no auto-advance at end). */
+     *  it the same. */
     fun playRadio(station: RadioStation) {
-        val stub = TrackRecord(
-            relativePath = station.url,
-            title        = station.name,
-            artist       = station.description.orEmpty(),
-            album        = "Internet Radio",
-            albumArtist  = null,
-            trackNumber  = 0,
-            discNumber   = 1,
-            durationMs   = 0L,
-            year         = null,
-            mime         = null,
+        val stub = streamStub(
+            url = station.url,
+            title = station.name,
+            artist = station.description.orEmpty(),
+            album = "Internet Radio",
+            durationMs = 0L,
         )
-        currentRadio = station
-        queue.set(listOf(stub), 0)
         Log.i(TAG, "playRadio: ${station.name} @ ${station.url}")
-        startRadioDecode(station)
+        playStream(Stream.Radio(station), stub)
+    }
+
+    /** Play one archived episode of a show. */
+    fun playEpisode(episode: Stream.Episode, artist: String, airDate: String) {
+        val stub = streamStub(
+            url = episode.url,
+            title = episode.showTitle,
+            artist = artist,
+            album = airDate,
+            durationMs = episode.durationMs,
+        )
+        Log.i(TAG, "playEpisode: ${episode.showTitle} @ ${episode.url}")
+        playStream(episode, stub)
+    }
+
+    private fun streamStub(
+        url: String, title: String, artist: String, album: String, durationMs: Long,
+    ) = TrackRecord(
+        relativePath = url,
+        title        = title,
+        artist       = artist,
+        album        = album,
+        albumArtist  = null,
+        trackNumber  = 0,
+        discNumber   = 1,
+        durationMs   = durationMs,
+        year         = null,
+        mime         = null,
+    )
+
+    private fun playStream(stream: Stream, stub: TrackRecord) {
+        currentStream = stream
+        queue.set(listOf(stub), 0)
+        startStream(stream)
         onTrackChanged(stub)
     }
 
-    private fun startRadioDecode(station: RadioStation) {
-        interruptAndJoin()
-        val gen = ++decodeGen
+    private fun startStream(stream: Stream) {
+        retireDecode()
+        val gen = decodeGen
         seekOnStartMs = 0L
         decodedPositionMs = 0L
+        clearNowPlaying()
         sink.flush()
         paused = false
         setState(State.PLAYING)
-        thread = Thread({ runRadio(station, gen) }, "couchfi-radio").also { it.start() }
+        thread = Thread({ runStream(stream, gen) }, "couchfi-stream").also { it.start() }
+    }
+
+    /** Replace the now-playing line for the stream at [url], if it is
+     *  still the one playing. Used for stations whose track names come
+     *  from somewhere other than the stream itself. */
+    fun publishNowPlaying(url: String, title: String) {
+        if (stateRef != State.PLAYING || currentStream?.url != url) return
+        if (title == nowPlaying) return
+        nowPlaying = title
+        onNowPlayingChanged(title)
+    }
+
+    private fun clearNowPlaying() {
+        if (nowPlaying.isEmpty()) return
+        nowPlaying = ""
+        onNowPlayingChanged("")
     }
 
     fun next() {
+        if (isStream) return
         Log.i(TAG, "next: cursor=${queue.position} size=${queue.size} hasNext=${queue.hasNext}")
         val t = queue.moveNext() ?: run {
             Log.i(TAG, "next: at end of queue, stopping")
@@ -135,6 +200,7 @@ class PlaybackController(
     }
 
     fun prev() {
+        if (isStream) return
         Log.i(TAG, "prev: cursor=${queue.position} pos=${decodedPositionMs}ms")
         if (decodedPositionMs > 3_000L) {
             startCurrent(fromMs = 0L)
@@ -146,6 +212,7 @@ class PlaybackController(
     }
 
     fun seek(ms: Long) {
+        if (isStream) return
         val track = queue.current ?: return
         val clamped = ms.coerceAtLeast(0L).let {
             if (track.durationMs > 0) it.coerceAtMost(track.durationMs - 100) else it
@@ -177,9 +244,12 @@ class PlaybackController(
     }
 
     fun stop() {
-        interruptAndJoin()
+        retireDecode()
         sink.flush()   // dump the ring so stop is audibly instant
         paused = false
+        decodedPositionMs = 0L
+        pendingResumeMs = -1L
+        clearNowPlaying()
         setState(State.IDLE)
         // Queue and cursor are preserved so Play-after-Stop restarts track.
     }
@@ -193,9 +263,9 @@ class PlaybackController(
                 val resumeMs = pendingResumeMs.takeIf { it >= 0 }?.also {
                     pendingResumeMs = -1L
                 } ?: 0L
-                val radio = currentRadio
-                if (radio != null) {
-                    startRadioDecode(radio)
+                val stream = currentStream
+                if (stream != null) {
+                    startStream(stream)
                 } else if (queue.current != null) {
                     startCurrent(fromMs = resumeMs)
                 }
@@ -206,8 +276,8 @@ class PlaybackController(
     // ── internals ──────────────────────────────────────────────────────
 
     private fun startCurrent(fromMs: Long) {
-        interruptAndJoin()
-        val gen = ++decodeGen
+        retireDecode()
+        val gen = decodeGen
         val track = queue.current ?: return
         seekOnStartMs = fromMs
         decodedPositionMs = fromMs
@@ -217,7 +287,14 @@ class PlaybackController(
         thread = Thread({ runDecode(track, fromMs, gen) }, "couchfi-decode").also { it.start() }
     }
 
-    private fun interruptAndJoin() {
+    /** Cancel the current decode thread: it may no longer push audio or
+     *  change state, even if it outlives the join below. */
+    private fun retireDecode() {
+        synchronized(connectionLock) {
+            decodeGen++
+            activeConnection?.abort()
+            activeConnection = null
+        }
         thread?.interrupt()
         runCatching { thread?.join(500) }
         thread = null
@@ -244,6 +321,7 @@ class PlaybackController(
                     onPositionUs = { us -> if (gen == decodeGen) decodedPositionMs = us / 1_000L },
                     onSampleRate = { rate -> if (gen == decodeGen) onSourceRate(rate) },
                     sink = Decoder.PcmSink { pcm, frames -> pushAll(pcm, frames, gen) },
+                    shouldContinue = { gen == decodeGen },
                 )
             }
             // Decoder.decode() returns in two cases:
@@ -276,12 +354,11 @@ class PlaybackController(
         }
     }
 
-    private fun runRadio(station: RadioStation, gen: Int) {
-        Log.i(TAG, "runRadio BEGIN: ${station.name} gen=$gen")
-        nowPlaying = ""
+    private fun runStream(stream: Stream, gen: Int) {
+        Log.i(TAG, "runStream BEGIN: ${stream.url} gen=$gen")
         try {
             Decoder().decodeUrl(
-                url = station.url,
+                url = stream.url,
                 onPositionUs = { us -> if (gen == decodeGen) decodedPositionMs = us / 1_000L },
                 onNowPlaying = { title ->
                     if (gen == decodeGen) {
@@ -291,15 +368,24 @@ class PlaybackController(
                 },
                 onSampleRate = { rate -> if (gen == decodeGen) onSourceRate(rate) },
                 sink = Decoder.PcmSink { pcm, frames ->
-                    val scaled = applyRadioGain(pcm, frames)
-                    pushAll(scaled, frames, gen)
+                    val out = if (stream is Stream.Radio) applyRadioGain(pcm, frames) else pcm
+                    pushAll(out, frames, gen)
                 },
+                onOpened = { connection ->
+                    synchronized(connectionLock) {
+                        (gen == decodeGen).also { if (it) activeConnection = connection }
+                    }
+                },
+                shouldContinue = { gen == decodeGen },
             )
         } catch (t: Throwable) {
-            Log.e(TAG, "radio decode failed", t)
+            Log.e(TAG, "stream decode failed", t)
         }
-        Log.i(TAG, "runRadio END: ${station.name} gen=$gen")
-        if (gen == decodeGen) setState(State.IDLE)
+        Log.i(TAG, "runStream END: gen=$gen")
+        if (gen == decodeGen) {
+            clearNowPlaying()
+            setState(State.IDLE)
+        }
     }
 
     private fun applyRadioGain(pcm: FloatArray, frames: Int): FloatArray {

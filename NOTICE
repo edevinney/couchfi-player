@@ -59,6 +59,14 @@ Licensed under the Apache License, Version 2.0.
 Source: https://bitbucket.org/snakeyaml/snakeyaml
 
 -------------------------------------------------------------------------
+jsoup
+org.jsoup:jsoup:1.17.2 (declared in app/build.gradle.kts)
+
+HTML parser used to read the WPFW archive and playlist pages.
+Licensed under the MIT License.
+Source: https://github.com/jhy/jsoup
+
+-------------------------------------------------------------------------
 smbj
 com.hierynomus:smbj:0.13.0 (declared in app/build.gradle.kts)
 

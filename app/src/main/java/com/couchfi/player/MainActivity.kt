@@ -16,10 +16,15 @@ import android.util.Log
 import android.view.KeyEvent
 import androidx.activity.OnBackPressedCallback
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import com.couchfi.player.art.AlbumArtStore
 import com.couchfi.player.library.LibraryDb
 import com.couchfi.player.library.RadioStation
 import com.couchfi.player.library.TrackRecord
+import com.couchfi.player.library.WpfwArchive
+import com.couchfi.player.library.WpfwEpisode
+import com.couchfi.player.library.WpfwPlaylist
+import com.couchfi.player.library.WpfwShow
 import com.couchfi.player.playback.PlaybackController
 import com.couchfi.player.playback.PlaybackService
 import com.couchfi.player.settings.OutputMode
@@ -38,7 +43,8 @@ class MainActivity :
     OutputModeDialogFragment.Host,
     RadioGainDialogFragment.Host,
     AdvancedSettingsDialogFragment.Host,
-    SmbSetupDialogFragment.Host {
+    SmbSetupDialogFragment.Host,
+    WpfwEpisodesFragment.Host {
 
     private val usbManager by lazy { getSystemService(Context.USB_SERVICE) as UsbManager }
 
@@ -152,6 +158,7 @@ class MainActivity :
             }
             if (svc.isReady()) {
                 onServiceReady()
+                refreshVisibleScreen()
             } else if (currentFragment() == null) {
                 // Something is always better than a grey hold — show the
                 // home chrome even before SMB init completes. onServiceReady
@@ -209,23 +216,23 @@ class MainActivity :
 
     override fun onStop() {
         super.onStop()
+        // Leaving the app by any route ends the session: stop, flush and
+        // hand the DAC back. The queue and station are kept for return.
+        if (!isChangingConfigurations) {
+            Log.i(TAG, "activity stopped → releasing audio")
+            runCatching { service?.releaseAudio() }
+        }
         if (bound) {
             service?.removeListener(serviceListener)
             unbindService(serviceConn)
             bound = false
+            // Don't keep the reference: the service may be replaced before
+            // we bind again. onServiceConnected sets it afresh.
+            service = null
         }
     }
 
     override fun onDestroy() {
-        // Back-at-root / explicit finish → release the DAC so other apps
-        // get their audio back, but leave SMB + library DB + controller
-        // state alive in the service so the next launch skips the cold
-        // path. Task removal via swipe-from-recents is handled by
-        // PlaybackService.onTaskRemoved and does the full shutdown.
-        if (isFinishing) {
-            Log.i(TAG, "activity finishing → releasing audio hardware (service stays)")
-            runCatching { service?.releaseAudio() }
-        }
         super.onDestroy()
         runCatching { unregisterReceiver(permissionReceiver) }
     }
@@ -306,7 +313,13 @@ class MainActivity :
         val cur = currentFragment()
         Log.i(TAG, "onServiceReady: track count=$existing, currentFragment=${cur?.javaClass?.simpleName}")
         when (cur) {
-            null, is ScanFragment -> if (existing == 0) runScan() else showLibraryRoot()
+            null, is ScanFragment -> if (existing == 0) runScan() else {
+                showLibraryRoot()
+                // A new activity over a live service: bring back the last
+                // item, stopped, with Back leading to the home screen.
+                if (cur == null && !supportFragmentManager.isStateSaved &&
+                    service?.playback?.currentTrack != null) showPlayer()
+            }
             is HomeFragment       -> cur.refreshForReadyService()
             else                  -> { /* keep current fragment in place */ }
         }
@@ -363,6 +376,15 @@ class MainActivity :
             .replace(R.id.main_fragment, PlayerFragment())
             .addToBackStack("player")
             .commit()
+    }
+
+    /** State changes aren't delivered while the listener is removed, so
+     *  bring the screen up to date after rebinding. */
+    private fun refreshVisibleScreen() {
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pushTrackToFragment()
+        pushNowPlayingToFragment()
+        pushStateToFragment(currentState())
     }
 
     private fun pushStateToFragment(s: PlaybackController.State) {
@@ -472,6 +494,31 @@ class MainActivity :
         showDetail(DetailFragment.forAlbum(artist, album))
     }
 
+    override fun onHomeOpenWpfwShow(code: String) {
+        supportFragmentManager.beginTransaction()
+            .replace(R.id.main_fragment, WpfwEpisodesFragment.create(code))
+            .addToBackStack("wpfw")
+            .commit()
+    }
+
+    // ── WpfwEpisodesFragment.Host ──────────────────────────────────────────
+
+    override fun onPlayWpfwEpisode(show: WpfwShow, episode: WpfwEpisode) {
+        val pb = service?.ensurePlayable() ?: return
+        currentTrack = null
+        pb.playEpisode(
+            PlaybackController.Stream.Episode(
+                url        = episode.url,
+                showTitle  = show.title,
+                airTimeMs  = episode.airTimeMs,
+                durationMs = episode.durationMs,
+            ),
+            artist  = "WPFW",
+            airDate = WpfwArchive.formatAirTime(episode.airTimeMs),
+        )
+        showPlayer()
+    }
+
     override fun onHomePlaySong(track: TrackRecord, queue: List<TrackRecord>, index: Int) {
         val pb = service?.ensurePlayable() ?: return
         currentTrack = null
@@ -565,6 +612,9 @@ class MainActivity :
     // currentPlaybackState() is shared with HomeFragment.Host above.
 
     private fun playAllQueued(tracks: List<TrackRecord>, shuffled: Boolean) {
+        // A large queue takes a while to build. If the user has left in the
+        // meantime, don't start playing behind their back.
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         val pb = service?.ensurePlayable() ?: return
         if (tracks.isEmpty()) return
         currentTrack = null
@@ -601,6 +651,24 @@ class MainActivity :
     }
 
     override fun currentIsRadio(): Boolean = service?.playback?.isRadio == true
+    override fun currentIsStream(): Boolean = service?.playback?.isStream == true
+
+    override fun currentHasTracks(): Boolean =
+        when (val s = service?.playback?.currentStream) {
+            is PlaybackController.Stream.Episode -> true
+            is PlaybackController.Stream.Radio   -> WpfwPlaylist.isWpfwStream(s.url)
+            null                                 -> false
+        }
+
+    override fun onPlayerOpenTracks() {
+        val dialog = when (val s = service?.playback?.currentStream) {
+            is PlaybackController.Stream.Episode ->
+                WpfwTracksDialogFragment.episode(s.showTitle, s.airTimeMs, s.durationMs)
+            is PlaybackController.Stream.Radio -> WpfwTracksDialogFragment.live()
+            null -> return
+        }
+        dialog.show(supportFragmentManager, "wpfw-tracks")
+    }
 
     override fun currentRadioGainDb(): Float =
         service?.playback?.radioGainDb ?: 0f

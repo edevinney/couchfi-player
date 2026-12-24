@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal"
+    android:gravity="center_vertical">
+
+    <CheckBox
+        android:id="@+id/wpfw_pin"
+        android:layout_width="56dp"
+        android:layout_height="56dp"
+        android:paddingStart="12dp"
+        android:background="@drawable/icon_focus_bg"
+        android:contentDescription="Pin this show" />
+
+    <TextView
+        android:id="@+id/wpfw_title"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:padding="14dp"
+        android:textColor="@android:color/white"
+        android:textSize="22sp"
+        android:singleLine="true"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:clickable="true"
+        android:background="@drawable/entry_focus_bg" />
+</LinearLayout>

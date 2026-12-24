@@ -5,7 +5,7 @@
     android:orientation="horizontal"
     android:background="@android:color/black">
 
-    <!-- Left tab strip: Music / Radio, labels rotated 90°. Each tab is
+    <!-- Left tab strip: Music / Radio / WPFW, labels rotated 90°. Each tab is
          fixed 108×64dp (pre-rotation): 108 gives 'MUSIC' a comfortable
          cushion along its own axis, 64 is the perpendicular thickness.
          Tabs are centered vertically with a generous gap between them. -->
@@ -43,10 +43,28 @@
             android:id="@+id/tab_radio"
             android:layout_width="108dp"
             android:layout_height="64dp"
+            android:layout_marginBottom="76dp"
             android:paddingStart="4dp"
             android:paddingEnd="4dp"
             android:gravity="center"
             android:text="RADIO"
+            android:textColor="@android:color/white"
+            android:textSize="18sp"
+            android:textStyle="bold"
+            android:letterSpacing="0.2"
+            android:rotation="-90"
+            android:focusable="true"
+            android:clickable="true"
+            android:background="@drawable/tab_focus_bg" />
+
+        <TextView
+            android:id="@+id/tab_wpfw"
+            android:layout_width="108dp"
+            android:layout_height="64dp"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:gravity="center"
+            android:text="WPFW"
             android:textColor="@android:color/white"
             android:textSize="18sp"
             android:textStyle="bold"

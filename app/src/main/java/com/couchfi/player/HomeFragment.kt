@@ -21,11 +21,13 @@ import com.couchfi.player.library.ArtistEntry
 import com.couchfi.player.library.LibraryDb
 import com.couchfi.player.library.RadioStation
 import com.couchfi.player.library.TrackRecord
+import com.couchfi.player.library.WpfwArchive
+import com.couchfi.player.library.WpfwShow
 import com.couchfi.player.playback.PlaybackController
 
 class HomeFragment : Fragment() {
 
-    enum class Tab { MUSIC, RADIO }
+    enum class Tab { MUSIC, RADIO, WPFW }
     enum class MusicCategory { ARTISTS, ALBUMS, SONGS }
 
     interface Host {
@@ -37,6 +39,7 @@ class HomeFragment : Fragment() {
         // Drill into detail screens.
         fun onHomeOpenArtist(artist: String)
         fun onHomeOpenAlbum(artist: String, album: String)
+        fun onHomeOpenWpfwShow(code: String)
 
         // Play actions.
         fun onHomePlaySong(track: TrackRecord, queue: List<TrackRecord>, index: Int)
@@ -60,6 +63,7 @@ class HomeFragment : Fragment() {
     // ── view refs ──────────────────────────────────────────────────────
     private lateinit var tabMusic:    TextView
     private lateinit var tabRadio:    TextView
+    private lateinit var tabWpfw:     TextView
     private lateinit var topBar:      ViewGroup
     private lateinit var catArtists:  Button
     private lateinit var catAlbums:   Button
@@ -72,6 +76,13 @@ class HomeFragment : Fragment() {
     private lateinit var alphaBar:    ViewGroup
     private var adapter: GridTileAdapter = GridTileAdapter(art = null) { tile -> onTileClicked(tile) }
     private val radioAdapter = BrowseAdapter { item -> onRadioRowClicked(item) }
+
+    private var wpfwShows: List<WpfwShow> = emptyList()
+    private val wpfwAdapter = WpfwShowAdapter(
+        onOpen      = { show -> host?.onHomeOpenWpfwShow(show.code) },
+        onTogglePin = { show -> togglePin(show) },
+        onRetry     = { loadGrid() },
+    )
 
     // ── state (persisted across recreation) ────────────────────────────
     private var tab: Tab = Tab.MUSIC
@@ -90,6 +101,7 @@ class HomeFragment : Fragment() {
         val v = inflater.inflate(R.layout.fragment_home, container, false)
         tabMusic    = v.findViewById(R.id.tab_music)
         tabRadio    = v.findViewById(R.id.tab_radio)
+        tabWpfw     = v.findViewById(R.id.tab_wpfw)
         topBar      = v.findViewById(R.id.top_bar)
         catArtists  = v.findViewById(R.id.cat_artists)
         catAlbums   = v.findViewById(R.id.cat_albums)
@@ -161,14 +173,18 @@ class HomeFragment : Fragment() {
                 // the very first layout pass — post once more so the row
                 // is on screen before we ask it to take focus.
                 grid.post {
-                    val vh = grid.findViewHolderForAdapterPosition(pendingFocus)
-                    if (vh != null) vh.itemView.requestFocus()
-                    else grid.requestFocus()
+                    if (!focusRow(pendingFocus)) grid.requestFocus()
                 }
             } else {
                 grid.requestFocus()
             }
         }
+    }
+
+    /** Focus a row; on the WPFW tab that means its title, not the checkbox. */
+    private fun focusRow(position: Int): Boolean {
+        val row = grid.findViewHolderForAdapterPosition(position)?.itemView ?: return false
+        return (row.findViewById<View>(R.id.wpfw_title) ?: row).requestFocus()
     }
 
     override fun onResume() {
@@ -178,7 +194,8 @@ class HomeFragment : Fragment() {
         // installed before service readiness and missed the one-shot
         // refresh callback because the activity was paused behind a USB
         // permission dialog), reload now that the host is in hand.
-        if (this::grid.isInitialized && adapter.itemCount == 0 && host?.libraryDb() != null) {
+        if (this::grid.isInitialized && grid.adapter === adapter &&
+            adapter.itemCount == 0 && host?.libraryDb() != null) {
             Log.i(TAG, "onResume: grid empty but DB is ready, reloading")
             loadGrid()
         }
@@ -232,6 +249,7 @@ class HomeFragment : Fragment() {
             val text = when (a) {
                 is GridTileAdapter -> a.primaryAt(i)
                 is BrowseAdapter   -> a.primaryAt(i)
+                is WpfwShowAdapter -> a.primaryAt(i)
                 else               -> null
             } ?: continue
             val firstChar = text.firstOrNull { !it.isWhitespace() } ?: continue
@@ -252,7 +270,7 @@ class HomeFragment : Fragment() {
         }
         Log.i(TAG, "refreshForReadyService: reloading grid")
         adapter = GridTileAdapter(art = host?.albumArtStore()) { tile -> onTileClicked(tile) }
-        grid.adapter = adapter
+        if (tab == Tab.MUSIC) grid.adapter = adapter
         loadGrid()
     }
 
@@ -268,6 +286,7 @@ class HomeFragment : Fragment() {
     private fun wireTabs() {
         bindActivate(tabMusic) { setTab(Tab.MUSIC) }
         bindActivate(tabRadio) { setTab(Tab.RADIO) }
+        bindActivate(tabWpfw)  { setTab(Tab.WPFW) }
     }
 
     private fun wireCategories() {
@@ -327,7 +346,8 @@ class HomeFragment : Fragment() {
     private fun applyTab() {
         tabMusic.isSelected = (tab == Tab.MUSIC)
         tabRadio.isSelected = (tab == Tab.RADIO)
-        // On the radio tab, hide the music-only category buttons + Play All +
+        tabWpfw.isSelected  = (tab == Tab.WPFW)
+        // On the radio and WPFW tabs, hide the music-only category buttons + Play All +
         // Shuffle (radio is a "pick a station" affordance, no play-all scope).
         val musicMode = tab == Tab.MUSIC
         catArtists.visibility = if (musicMode) View.VISIBLE else View.GONE
@@ -344,7 +364,7 @@ class HomeFragment : Fragment() {
             grid.adapter = adapter
         } else {
             grid.layoutManager = LinearLayoutManager(requireContext())
-            grid.adapter = radioAdapter
+            grid.adapter = if (tab == Tab.WPFW) wpfwAdapter else radioAdapter
         }
 
         applyCategorySelection()
@@ -384,6 +404,12 @@ class HomeFragment : Fragment() {
                 MusicCategory.SONGS   -> "Songs"
             }
             Tab.RADIO -> "Internet Radio"
+            Tab.WPFW  -> "WPFW Archive"
+        }
+
+        if (snapshotTab == Tab.WPFW) {
+            loadWpfw()
+            return
         }
 
         Thread {
@@ -393,7 +419,7 @@ class HomeFragment : Fragment() {
                     BrowseItem(primary = s.name, secondary = s.description, payload = s)
                 }
                 activity?.runOnUiThread {
-                    if (!isAdded) return@runOnUiThread
+                    if (!isAdded || tab != snapshotTab) return@runOnUiThread
                     Log.i(TAG, "loadGrid: submitting ${rows.size} radio rows")
                     radioAdapter.submit(rows)
                     subtitle.text = "${subtitle.text}  ·  ${rows.size}"
@@ -407,13 +433,59 @@ class HomeFragment : Fragment() {
                 Log.e(TAG, "grid load failed", t); emptyList()
             }
             activity?.runOnUiThread {
-                if (!isAdded) return@runOnUiThread
+                if (!isAdded || tab != snapshotTab) return@runOnUiThread
                 Log.i(TAG, "loadGrid: submitting ${items.size} tiles to adapter")
                 adapter.submit(items)
                 subtitle.text = "${subtitle.text}  ·  ${items.size}"
                 restoreScrollOrFocusGrid()
             }
         }.start()
+    }
+
+    // ── WPFW archive ───────────────────────────────────────────────────
+
+    private fun loadWpfw() {
+        subtitle.text = "WPFW Archive  ·  loading…"
+        Thread {
+            val result = runCatching { WpfwArchive.shows() }
+            activity?.runOnUiThread {
+                if (!isAdded || tab != Tab.WPFW) return@runOnUiThread
+                result.onSuccess { shows ->
+                    wpfwShows = shows
+                    subtitle.text = "WPFW Archive  ·  ${shows.size} shows"
+                    wpfwAdapter.submit(shows, pinnedShows())
+                    if (pendingScrollState == null && pendingFocusPosition == RecyclerView.NO_POSITION) {
+                        grid.post { focusRow(wpfwAdapter.firstShowPosition()) }
+                    } else {
+                        restoreScrollOrFocusGrid()
+                    }
+                }.onFailure {
+                    Log.e(TAG, "WPFW archive load failed", it)
+                    subtitle.text = "WPFW Archive"
+                    wpfwAdapter.showError("Couldn't load the archive")
+                }
+            }
+        }.start()
+    }
+
+    private fun pinnedShows(): Set<String> =
+        prefs().getStringSet(KEY_PINS, null).orEmpty()
+
+    private fun togglePin(show: WpfwShow) {
+        val pins = pinnedShows().toMutableSet()
+        if (!pins.remove(show.code)) pins.add(show.code)
+        prefs().edit().putStringSet(KEY_PINS, pins).apply()
+        wpfwAdapter.submit(wpfwShows, pins)
+        // The show has moved groups; follow it, staying on its checkbox.
+        val position = wpfwAdapter.positionOf(show.code)
+        grid.scrollToPosition(position)
+        grid.post {
+            grid.findViewHolderForAdapterPosition(position)
+                ?.itemView?.findViewById<View>(R.id.wpfw_pin)?.let { pin ->
+                    pin.isFocusable = true
+                    pin.requestFocus()
+                }
+        }
     }
 
     private fun onRadioRowClicked(item: BrowseItem) {
@@ -423,7 +495,7 @@ class HomeFragment : Fragment() {
 
     private fun buildTiles(tab: Tab, cat: MusicCategory): List<GridTile> {
         return when (tab) {
-            Tab.RADIO -> emptyList()
+            Tab.RADIO, Tab.WPFW -> emptyList()
             Tab.MUSIC -> {
                 val db = host?.libraryDb() ?: return emptyList()
                 when (cat) {
@@ -494,14 +566,8 @@ class HomeFragment : Fragment() {
         Thread {
             val tracks: List<TrackRecord> = try {
                 when (musicCategory) {
-                    MusicCategory.ARTISTS -> db.listArtists().flatMap { artist ->
-                        db.listAlbumsByArtist(artist).flatMap { a ->
-                            db.listTracksInAlbum(a.artist, a.album)
-                        }
-                    }
-                    MusicCategory.ALBUMS -> db.listAllAlbums().flatMap { a ->
-                        db.listTracksInAlbum(a.artist, a.album)
-                    }
+                    MusicCategory.ARTISTS -> db.listAllTracksByArtist()
+                    MusicCategory.ALBUMS -> db.listAllTracksByAlbum()
                     MusicCategory.SONGS -> db.listAllSongs()
                 }
             } catch (t: Throwable) {
@@ -524,6 +590,7 @@ class HomeFragment : Fragment() {
         private const val KEY_TAB  = "home.tab"
         private const val KEY_CAT  = "home.cat"
         private const val KEY_SHUF = "home.shuffle"
+        private const val KEY_PINS = "home.wpfw.pinned"
         private const val PREFS    = "couchfi.home"
     }
 }

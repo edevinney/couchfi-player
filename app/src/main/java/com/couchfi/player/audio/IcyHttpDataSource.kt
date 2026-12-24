@@ -144,6 +144,13 @@ class IcyHttpDataSource(
         System.arraycopy(backBuf, srcOff, dst, dstOff, n)
     }
 
+    /** Cancel the HTTP connection from another thread, unblocking a read
+     *  in progress. Runs on its own thread because socket teardown is not
+     *  allowed on the main thread. */
+    fun abort() {
+        Thread({ runCatching { connection.disconnect() } }, "couchfi-icy-abort").start()
+    }
+
     override fun close() {
         runCatching { input.close() }
         runCatching { connection.disconnect() }

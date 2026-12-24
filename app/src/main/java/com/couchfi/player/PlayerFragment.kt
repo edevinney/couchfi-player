@@ -43,6 +43,11 @@ class PlayerFragment : Fragment() {
         /** Gain dB for the current radio (0 if no radio playing). */
         fun currentRadioGainDb(): Float
         fun onPlayerOpenRadioGain()
+
+        /** True for radio and archive episodes, which can't seek or skip. */
+        fun currentIsStream(): Boolean
+        fun currentHasTracks(): Boolean
+        fun onPlayerOpenTracks()
     }
 
     private val host: Host? get() = activity as? Host
@@ -57,6 +62,9 @@ class PlayerFragment : Fragment() {
     private lateinit var btnPlay: ImageButton
     private lateinit var modeLabel: TextView
     private lateinit var gainLabel: TextView
+    private lateinit var tracksLabel: TextView
+    /** Controls that don't apply to a stream. */
+    private var skipControls: List<View> = emptyList()
 
     private val tickHandler = Handler(Looper.getMainLooper())
     private var tickRunnable: Runnable? = null
@@ -85,6 +93,9 @@ class PlayerFragment : Fragment() {
         btnPlay = v.findViewById(R.id.btn_play)
         modeLabel = v.findViewById(R.id.player_mode)
         gainLabel = v.findViewById(R.id.player_gain)
+        tracksLabel = v.findViewById(R.id.player_tracks)
+        skipControls = listOf(R.id.btn_prev, R.id.btn_rew, R.id.btn_ff, R.id.btn_next, R.id.btn_shuffle)
+            .map { v.findViewById(it) }
         updateModeLabel(
             host?.currentOutputMode() ?: OutputMode.DEFAULT,
             host?.currentSourceRateHz() ?: 44_100,
@@ -92,6 +103,7 @@ class PlayerFragment : Fragment() {
         updateGainLabel()
         bindAction(modeLabel, "mode") { host?.onPlayerOpenOutputPicker() }
         bindAction(gainLabel, "gain") { host?.onPlayerOpenRadioGain() }
+        bindAction(tracksLabel, "tracks") { host?.onPlayerOpenTracks() }
 
         bindTrack(host?.currentTrack())
         host?.let { onStateChange(it.currentState()) }
@@ -203,9 +215,15 @@ class PlayerFragment : Fragment() {
         // On a radio stream, surface the Icy title in the big "title" slot
         // and push the station description back down to the album line.
         if (t.durationMs <= 0L) {
-            title.text  = if (icy.isNotBlank()) icy else t.title
-            artist.text = t.title
-            album.text  = t.browseArtist.ifBlank { "Internet Radio" }
+            if (icy.isNotBlank()) {
+                title.text  = icy
+                artist.text = t.title
+                album.text  = t.browseArtist.ifBlank { "Internet Radio" }
+            } else {
+                title.text  = t.title
+                artist.text = t.browseArtist
+                album.text  = t.album
+            }
         }
     }
 
@@ -217,12 +235,20 @@ class PlayerFragment : Fragment() {
         artist.text = t?.browseArtist.orEmpty()
         album.text  = t?.album.orEmpty()
         durationMs  = t?.durationMs ?: 0L
-        val isStream = durationMs <= 0L
-        total.text  = if (isStream) "live" else formatMs(durationMs)
+        val isLive = durationMs <= 0L
+        val canSeek = !isLive && host?.currentIsStream() != true
+        total.text  = if (isLive) "live" else formatMs(durationMs)
         seek.progress = 0
-        seek.isEnabled = !isStream          // no scrub on unbounded streams
-        seek.isFocusable = !isStream        // skip it during D-pad nav
-        elapsed.text = if (isStream) "" else "0:00"
+        seek.isEnabled = canSeek            // no scrub on streams
+        seek.isFocusable = canSeek          // skip it during D-pad nav
+        elapsed.text = if (isLive) "" else "0:00"
+        val canSkip = host?.currentIsStream() != true
+        skipControls.forEach {
+            it.isEnabled = canSkip
+            it.isFocusable = canSkip
+            it.alpha = if (canSkip) 1f else 0.3f
+        }
+        tracksLabel.visibility = if (host?.currentHasTracks() == true) View.VISIBLE else View.GONE
     }
 
     private fun startTicker() {
